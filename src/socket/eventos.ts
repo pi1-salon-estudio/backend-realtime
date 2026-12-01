@@ -1,6 +1,8 @@
 import type { Server, Socket } from 'socket.io'
 import { anfitrionDe, borrarSala, guardarMensaje, leerEnvio, leerSala } from '../chat/mensajes.js'
 import { avisarParticipantes, cargarPerfil } from '../chat/presencia.js'
+import { env } from '../config/env.js'
+import { leerCandidato, leerDescripcion, leerDestino, leerMedios, reenviarAUid, type Candidato, type Descripcion } from '../rtc/senal.js'
 
 export interface RespuestaPing {
   estado: 'ok'
@@ -27,6 +29,7 @@ function responder(ack: unknown, respuesta: unknown): void {
 
 // Un archivo por grupo de eventos. base:ping comprueba la conexión.
 // sala:entrar, sala:salir y chat:enviar son el chat del sprint 3.
+// rtc:* reenvía la señal de WebRTC (TS-03). El audio y el video no pasan por el servidor.
 // Para llegar aquí el socket ya pasó por exigirSesion: socket.data.uid existe.
 export function registrarEventos(io: Server): void {
   io.on('connection', (socket) => {
@@ -55,7 +58,7 @@ export function registrarEventos(io: Server): void {
       anfitrionesDe(socket).set(salaId, anfitrion)
       // Entrar dos veces (por ejemplo, al reconectar) no duplica: la lista sale de las conexiones.
       const participantes = await avisarParticipantes(io, salaId, anfitrion)
-      responder(ack, { ok: true, salaId, participantes })
+      responder(ack, { ok: true, salaId, participantes, ice: env.iceServers })
     })
 
     socket.on('sala:salir', async (entrada: unknown, ack: unknown) => {
@@ -69,6 +72,7 @@ export function registrarEventos(io: Server): void {
       const anfitrion = anfitrionesDe(socket).get(salaId)
       anfitrionesDe(socket).delete(salaId)
       responder(ack, { ok: true, salaId })
+      await avisarSalidaDeVideo(io, salaId, String(socket.data.uid))
       if (anfitrion !== undefined) await avisarParticipantes(io, salaId, anfitrion)
     })
 
@@ -115,10 +119,33 @@ export function registrarEventos(io: Server): void {
       responder(ack, guardado)
     })
 
+    socket.on('rtc:oferta', (entrada: unknown, ack: unknown) => {
+      void reenviarSenal(io, socket, 'rtc:oferta', 'offer', entrada, ack)
+    })
+    socket.on('rtc:respuesta', (entrada: unknown, ack: unknown) => {
+      void reenviarSenal(io, socket, 'rtc:respuesta', 'answer', entrada, ack)
+    })
+    socket.on('rtc:candidato', (entrada: unknown, ack: unknown) => {
+      void reenviarCandidato(io, socket, entrada, ack)
+    })
+    socket.on('rtc:medios', (entrada: unknown, ack: unknown) => {
+      const salaId = leerSala(entrada)
+      const medios = leerMedios(entrada)
+      if (!salaId || !medios || !salasDe(socket).has(salaId)) {
+        responder(ack, { ok: false, codigo: 'NO_ESTAS_EN_LA_SALA', mensaje: 'Entra a la sala antes de conectar el video.' })
+        return
+      }
+      socket.to(nombreSala(salaId)).emit('rtc:medios', { salaId, uid: String(socket.data.uid), ...medios })
+      responder(ack, { ok: true })
+    })
+
     socket.on('disconnect', (motivo) => {
       console.log(`Desconexión ${socket.id} (${motivo}). Conectados: ${io.of('/').sockets.size}`)
       // En «disconnect» la conexión ya salió de sus rooms: la lista que se emite ya no la incluye.
       for (const [salaId, anfitrion] of anfitrionesDe(socket)) {
+        avisarSalidaDeVideo(io, salaId, String(socket.data.uid)).catch((error: unknown) => {
+          console.error(`No se pudo cerrar el video en ${salaId}`, error)
+        })
         avisarParticipantes(io, salaId, anfitrion).catch((error: unknown) => {
           console.error(`No se pudo avisar la salida en ${salaId}`, error)
         })
@@ -129,4 +156,85 @@ export function registrarEventos(io: Server): void {
 
 function nombreSala(salaId: string): string {
   return `sala:${salaId}`
+}
+
+// Si a esa persona le queda otra pestaña en la sala, el video sigue. Si no queda ninguna,
+// los demás cierran la conexión con ella.
+async function avisarSalidaDeVideo(io: Server, salaId: string, uid: string): Promise<void> {
+  const conexiones = await io.in(nombreSala(salaId)).fetchSockets()
+  if (conexiones.some((conexion) => String(conexion.data.uid) === uid)) return
+  io.to(nombreSala(salaId)).emit('rtc:salio', { salaId, uid })
+}
+
+async function reenviarSenal(
+  io: Server,
+  socket: Socket,
+  evento: 'rtc:oferta' | 'rtc:respuesta',
+  tipo: 'offer' | 'answer',
+  entrada: unknown,
+  ack: unknown,
+): Promise<void> {
+  const salaId = salaDondeEsta(socket, entrada, ack)
+  if (!salaId) return
+  const para = leerDestino(entrada)
+  const descripcion = leerDescripcion(entrada, tipo)
+  if (!para || !descripcion) {
+    responder(ack, { ok: false, codigo: 'SENAL_INVALIDA', mensaje: 'No pudimos conectar el video. Vuelve a entrar a la sala.' })
+    return
+  }
+  if (para === String(socket.data.uid)) {
+    responder(ack, { ok: false, codigo: 'SENAL_INVALIDA', mensaje: 'No pudimos conectar el video. Vuelve a entrar a la sala.' })
+    return
+  }
+  const enviados = await emitirAUid(io, salaId, para, evento, { salaId, de: String(socket.data.uid), descripcion })
+  responder(ack, enviados > 0 ? { ok: true } : { ok: false, codigo: 'PAR_NO_ENCONTRADO', mensaje: 'Esa persona ya no está en la sala.' })
+}
+
+async function reenviarCandidato(io: Server, socket: Socket, entrada: unknown, ack: unknown): Promise<void> {
+  const salaId = salaDondeEsta(socket, entrada, ack)
+  if (!salaId) return
+  const para = leerDestino(entrada)
+  const candidato = leerCandidato(entrada)
+  if (!para || !candidato) {
+    responder(ack, { ok: false, codigo: 'SENAL_INVALIDA', mensaje: 'No pudimos conectar el video. Vuelve a entrar a la sala.' })
+    return
+  }
+  const enviados = await emitirAUid(io, salaId, para, 'rtc:candidato', {
+    salaId,
+    de: String(socket.data.uid),
+    candidato,
+  })
+  responder(ack, enviados > 0 ? { ok: true } : { ok: false, codigo: 'PAR_NO_ENCONTRADO', mensaje: 'Esa persona ya no está en la sala.' })
+}
+
+function salaDondeEsta(socket: Socket, entrada: unknown, ack: unknown): string | null {
+  const salaId = leerSala(entrada)
+  if (!salaId || !salasDe(socket).has(salaId)) {
+    responder(ack, { ok: false, codigo: 'NO_ESTAS_EN_LA_SALA', mensaje: 'Entra a la sala antes de conectar el video.' })
+    return null
+  }
+  if (!leerDestino(entrada)) {
+    responder(ack, { ok: false, codigo: 'SENAL_INVALIDA', mensaje: 'No pudimos conectar el video. Vuelve a entrar a la sala.' })
+    return null
+  }
+  return salaId
+}
+
+async function emitirAUid(
+  io: Server,
+  salaId: string,
+  uid: string,
+  evento: string,
+  datos: { salaId: string; de: string; descripcion?: Descripcion; candidato?: Candidato },
+): Promise<number> {
+  const conexiones = await io.in(nombreSala(salaId)).fetchSockets()
+  return reenviarAUid(
+    conexiones.map((conexion) => ({
+      uid: String(conexion.data.uid),
+      emitir: (nombre, carga) => conexion.emit(nombre, carga),
+    })),
+    uid,
+    evento,
+    datos,
+  )
 }
