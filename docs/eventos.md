@@ -58,7 +58,7 @@ Mete la conexión en la sala. Sin este paso, `chat:enviar` no guarda nada. La sa
 
 | Dirección | Datos que envía | Respuesta (ack) |
 |---|---|---|
-| Cliente → servidor | `{ "salaId": "7Qk2mXrB9tLwN4pZs1Ha" }` | `{ "ok": true, "salaId": "7Qk2mXrB9tLwN4pZs1Ha", "participantes": [Participante] }` |
+| Cliente → servidor | `{ "salaId": "7Qk2mXrB9tLwN4pZs1Ha" }` | `{ "ok": true, "salaId": "7Qk2mXrB9tLwN4pZs1Ha", "participantes": [Participante], "ice": [ServidorIce] }` |
 
 Si el ID no existe o no sirve: `{ "ok": false, "codigo": "SALA_NO_ENCONTRADA", "mensaje": "No encontramos una sala con ese ID." }`.
 
@@ -119,6 +119,56 @@ Lo emite el servidor a quienes están en la sala, menos a quien lo envió. Quien
 | Servidor → cliente | `{ "id", "salaId", "texto", "autorUid", "nombreUsuario", "creadoEn" }` |
 
 El historial no viaja por aquí. Se lee con `GET /api/v1/salas/{id}/mensajes` en la API.
+
+## Audio y video (TS-03)
+
+El servidor no transporta el audio ni el video. Solo presenta a las dos personas y les pasa tres mensajes hasta que sus navegadores quedan conectados entre sí. Los servidores STUN y TURN salen de variables de entorno y viajan en la respuesta de `sala:entrar`, en el campo `ice`. La clave de TURN no se escribe en el repositorio.
+
+```text
+Ana                         servidor de tiempo real                         Luis
+ |  sala:entrar (recibe ice) |                                                |
+ |  rtc:oferta -------------->|  rtc:oferta --------------------------------> |
+ |                            | <------------------------------- rtc:respuesta |
+ | <--------- rtc:respuesta --|                                                |
+ |  rtc:candidato ----------->|  rtc:candidato -----------------------------> |
+ |                            |                                                |
+ | <==================== audio y video, directo ============================> |
+```
+
+Quien tiene el uid menor, si los dos tienen cámara o micrófono, es quien ofrece. Si solo uno tiene medios, ese ofrece. El otro responde. Al salir, si a esa persona no le queda otra conexión en la sala, el servidor emite `rtc:salio` y los demás cierran esa conexión.
+
+### `rtc:oferta` y `rtc:respuesta`
+
+| Dirección | Datos que envía | Respuesta (ack) |
+|---|---|---|
+| Cliente → servidor | `{ "salaId", "para": "uid", "descripcion": { "type": "offer" \| "answer", "sdp" } }` | `{ "ok": true }` |
+
+El servidor le agrega `de` (el uid de quien envía) y se la entrega solo a `para`, dentro de la misma sala. `rtc:respuesta` exige `type: "answer"`.
+
+### `rtc:candidato`
+
+| Dirección | Datos que envía | Respuesta (ack) |
+|---|---|---|
+| Cliente → servidor | `{ "salaId", "para": "uid", "candidato": { "candidate", "sdpMid", "sdpMLineIndex" } }` | `{ "ok": true }` |
+
+### `rtc:medios`
+
+Avisa si la cámara y el micrófono de esa persona están encendidos. No enciende ni apaga el dispositivo: eso lo hace el navegador.
+
+| Dirección | Datos |
+|---|---|
+| Cliente → servidor | `{ "salaId", "camara": true, "microfono": false }` |
+| Servidor → los demás | `{ "salaId", "uid", "camara", "microfono" }` |
+
+### `rtc:salio`
+
+Lo emite el servidor cuando esa persona ya no tiene ninguna conexión en la sala.
+
+| Dirección | Datos |
+|---|---|
+| Servidor → los demás | `{ "salaId", "uid" }` |
+
+Errores de la señal: `NO_ESTAS_EN_LA_SALA`, `SENAL_INVALIDA`, `PAR_NO_ENCONTRADO`.
 
 ## Reconexión
 
