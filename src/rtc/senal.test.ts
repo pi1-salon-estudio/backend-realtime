@@ -8,6 +8,11 @@ describe('leerDescripcion', () => {
     assert.deepEqual(leida, { type: 'offer', sdp: 'v=0' })
   })
 
+  it('conserva el salto de línea final del sdp', () => {
+  const sdp = 'v=0\r\na=mid:0\r\n'
+  assert.equal(leerDescripcion({ descripcion: { type: 'offer', sdp } }, 'offer')?.sdp, sdp)
+})
+
   it('rechaza una respuesta cuando el evento es una oferta', () => {
     assert.equal(leerDescripcion({ descripcion: { type: 'answer', sdp: 'v=0' } }, 'offer'), null)
   })
@@ -78,3 +83,4 @@ describe('uidValido', () => {
     assert.equal(uidValido('Ana123'), true)
   })
 })
+

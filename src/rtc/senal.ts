@@ -40,9 +40,10 @@ export function leerDescripcion(entrada: unknown, tipo: 'offer' | 'answer'): Des
   const { type, sdp } = entrada.descripcion
   if (type !== 'offer' && type !== 'answer') return null
   if (type !== tipo || typeof sdp !== 'string') return null
-  const texto = sdp.trim()
-  if (!texto || texto.length > LARGO_SDP) return null
-  return { type, sdp: texto }
+  // El SDP se reenvía tal cual: cada línea, incluida la última, termina en \r\n
+  // y el navegador rechaza la descripción si falta. trim() solo sirve para validar.
+  if (!sdp.trim() || sdp.length > LARGO_SDP) return null
+  return { type, sdp }
 }
 
 export function leerCandidato(entrada: unknown): Candidato | null {
