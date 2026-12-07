@@ -35,9 +35,15 @@ describe('leerCandidato', () => {
 })
 
 describe('leerMedios', () => {
-  it('exige los dos estados', () => {
-    assert.deepEqual(leerMedios({ camara: false, microfono: true }), { camara: false, microfono: true })
+  it('exige cámara y micrófono, y trata la pantalla como apagada si no viene', () => {
+    assert.deepEqual(leerMedios({ camara: false, microfono: true }), { camara: false, microfono: true, presentando: false })
+    assert.deepEqual(leerMedios({ camara: true, microfono: true, presentando: true }), {
+      camara: true,
+      microfono: true,
+      presentando: true,
+    })
     assert.equal(leerMedios({ camara: false }), null)
+    assert.equal(leerMedios({ camara: true, microfono: true, presentando: 'si' }), null)
   })
 })
 
