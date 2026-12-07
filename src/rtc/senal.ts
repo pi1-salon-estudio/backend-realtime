@@ -60,10 +60,11 @@ export function leerCandidato(entrada: unknown): Candidato | null {
   return candidato
 }
 
-export function leerMedios(entrada: unknown): { camara: boolean; microfono: boolean } | null {
+export function leerMedios(entrada: unknown): { camara: boolean; microfono: boolean; presentando: boolean } | null {
   if (!objeto(entrada)) return null
   if (typeof entrada.camara !== 'boolean' || typeof entrada.microfono !== 'boolean') return null
-  return { camara: entrada.camara, microfono: entrada.microfono }
+  if ('presentando' in entrada && typeof entrada.presentando !== 'boolean') return null
+  return { camara: entrada.camara, microfono: entrada.microfono, presentando: entrada.presentando === true }
 }
 
 export function leerServidoresIce(origen: {

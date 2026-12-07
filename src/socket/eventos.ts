@@ -2,6 +2,7 @@ import type { Server, Socket } from 'socket.io'
 import { anfitrionDe, borrarSala, guardarMensaje, leerEnvio, leerSala } from '../chat/mensajes.js'
 import { avisarParticipantes, cargarPerfil } from '../chat/presencia.js'
 import { env } from '../config/env.js'
+import { olvidarMedios, olvidarSala, guardarMedios, mediosDeSala } from '../rtc/estado-medios.js'
 import { leerCandidato, leerDescripcion, leerDestino, leerMedios, reenviarAUid, type Candidato, type Descripcion } from '../rtc/senal.js'
 
 export interface RespuestaPing {
@@ -58,7 +59,7 @@ export function registrarEventos(io: Server): void {
       anfitrionesDe(socket).set(salaId, anfitrion)
       // Entrar dos veces (por ejemplo, al reconectar) no duplica: la lista sale de las conexiones.
       const participantes = await avisarParticipantes(io, salaId, anfitrion)
-      responder(ack, { ok: true, salaId, participantes, ice: env.iceServers })
+      responder(ack, { ok: true, salaId, participantes, ice: env.iceServers, medios: mediosDeSala(salaId) })
     })
 
     socket.on('sala:salir', async (entrada: unknown, ack: unknown) => {
@@ -92,6 +93,7 @@ export function registrarEventos(io: Server): void {
         return
       }
       io.to(nombreSala(salaId)).emit('sala:eliminada', { salaId })
+      olvidarSala(salaId)
       await borrarSala(salaId)
       salasDe(socket).delete(salaId)
       anfitrionesDe(socket).delete(salaId)
@@ -135,7 +137,9 @@ export function registrarEventos(io: Server): void {
         responder(ack, { ok: false, codigo: 'NO_ESTAS_EN_LA_SALA', mensaje: 'Entra a la sala antes de conectar el video.' })
         return
       }
-      socket.to(nombreSala(salaId)).emit('rtc:medios', { salaId, uid: String(socket.data.uid), ...medios })
+      const uid = String(socket.data.uid)
+      guardarMedios(salaId, uid, medios)
+      socket.to(nombreSala(salaId)).emit('rtc:medios', { salaId, uid, ...medios })
       responder(ack, { ok: true })
     })
 
@@ -163,6 +167,7 @@ function nombreSala(salaId: string): string {
 async function avisarSalidaDeVideo(io: Server, salaId: string, uid: string): Promise<void> {
   const conexiones = await io.in(nombreSala(salaId)).fetchSockets()
   if (conexiones.some((conexion) => String(conexion.data.uid) === uid)) return
+  olvidarMedios(salaId, uid)
   io.to(nombreSala(salaId)).emit('rtc:salio', { salaId, uid })
 }
 
