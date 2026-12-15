@@ -4,6 +4,17 @@ import { avisarParticipantes, cargarPerfil } from '../chat/presencia.js'
 import { env } from '../config/env.js'
 import { olvidarMedios, olvidarSala, guardarMedios, mediosDeSala } from '../rtc/estado-medios.js'
 import { leerCandidato, leerDescripcion, leerDestino, leerMedios, reenviarAUid, type Candidato, type Descripcion } from '../rtc/senal.js'
+import {
+  DEMASIADOS,
+  DEMASIADOS_MENSAJES,
+  LIMITE_CHAT,
+  LIMITE_SALA,
+  LIMITE_SENAL,
+  NO_DISPONIBLE,
+  permitir,
+  type Contador,
+  type Limite,
+} from './limite.js'
 
 export interface RespuestaPing {
   estado: 'ok'
@@ -28,6 +39,35 @@ function responder(ack: unknown, respuesta: unknown): void {
   if (typeof ack === 'function') (ack as Ack)(respuesta)
 }
 
+function contadorDe(socket: Socket, grupo: string): Contador {
+  if (!(socket.data.limites instanceof Map)) socket.data.limites = new Map<string, Contador>()
+  const limites = socket.data.limites as Map<string, Contador>
+  let contador = limites.get(grupo)
+  if (!contador) {
+    contador = { inicio: Date.now(), usados: 0 }
+    limites.set(grupo, contador)
+  }
+  return contador
+}
+
+// Si la conexión pasó su límite responde el error y devuelve true: el evento no sigue.
+function frenado(socket: Socket, grupo: string, limite: Limite, ack: unknown, respuesta: unknown): boolean {
+  if (permitir(contadorDe(socket, grupo), limite, Date.now())) return false
+  console.log(`Límite de ${grupo} alcanzado por ${String(socket.data.uid)}`)
+  responder(ack, respuesta)
+  return true
+}
+
+// Un manejador async que falla (por ejemplo, Firestore no responde) no puede quedar
+// como promesa rechazada sin manejar: en Node 24 eso cierra el proceso y tumba todas
+// las salas. Aquí se escribe en el log y el cliente recibe un error claro.
+function protegido(evento: string, ack: unknown, tarea: () => Promise<void>): void {
+  tarea().catch((error: unknown) => {
+    console.error(`Error en ${evento}`, error)
+    responder(ack, NO_DISPONIBLE)
+  })
+}
+
 // Un archivo por grupo de eventos. base:ping comprueba la conexión.
 // sala:entrar, sala:salir y chat:enviar son el chat del sprint 3.
 // rtc:* reenvía la señal de WebRTC (TS-03). El audio y el video no pasan por el servidor.
@@ -42,95 +82,111 @@ export function registrarEventos(io: Server): void {
       ack(respuesta)
     })
 
-    socket.on('sala:entrar', async (entrada: unknown, ack: unknown) => {
-      const salaId = leerSala(entrada)
-      if (!salaId) {
-        responder(ack, { ok: false, codigo: 'SALA_NO_ENCONTRADA', mensaje: 'No encontramos una sala con ese ID.' })
-        return
-      }
-      const anfitrion = await anfitrionDe(salaId)
-      if (anfitrion === null) {
-        responder(ack, { ok: false, codigo: 'SALA_NO_ENCONTRADA', mensaje: 'No encontramos una sala con ese ID.' })
-        return
-      }
-      await cargarPerfil(socket)
-      await socket.join(nombreSala(salaId))
-      salasDe(socket).add(salaId)
-      anfitrionesDe(socket).set(salaId, anfitrion)
-      // Entrar dos veces (por ejemplo, al reconectar) no duplica: la lista sale de las conexiones.
-      const participantes = await avisarParticipantes(io, salaId, anfitrion)
-      responder(ack, { ok: true, salaId, participantes, ice: env.iceServers, medios: mediosDeSala(salaId) })
+    socket.on('sala:entrar', (entrada: unknown, ack: unknown) => {
+      if (frenado(socket, 'sala', LIMITE_SALA, ack, DEMASIADOS)) return
+      protegido('sala:entrar', ack, async () => {
+        const salaId = leerSala(entrada)
+        if (!salaId) {
+          responder(ack, { ok: false, codigo: 'SALA_NO_ENCONTRADA', mensaje: 'No encontramos una sala con ese ID.' })
+          return
+        }
+        const anfitrion = await anfitrionDe(salaId)
+        if (anfitrion === null) {
+          responder(ack, { ok: false, codigo: 'SALA_NO_ENCONTRADA', mensaje: 'No encontramos una sala con ese ID.' })
+          return
+        }
+        await cargarPerfil(socket)
+        await socket.join(nombreSala(salaId))
+        salasDe(socket).add(salaId)
+        anfitrionesDe(socket).set(salaId, anfitrion)
+        // Entrar dos veces (por ejemplo, al reconectar) no duplica: la lista sale de las conexiones.
+        const participantes = await avisarParticipantes(io, salaId, anfitrion)
+        responder(ack, { ok: true, salaId, participantes, ice: env.iceServers, medios: mediosDeSala(salaId) })
+      })
     })
 
-    socket.on('sala:salir', async (entrada: unknown, ack: unknown) => {
-      const salaId = leerSala(entrada)
-      if (!salaId) {
-        responder(ack, { ok: false, codigo: 'SALA_NO_ENCONTRADA', mensaje: 'No encontramos una sala con ese ID.' })
-        return
-      }
-      await socket.leave(nombreSala(salaId))
-      salasDe(socket).delete(salaId)
-      const anfitrion = anfitrionesDe(socket).get(salaId)
-      anfitrionesDe(socket).delete(salaId)
-      responder(ack, { ok: true, salaId })
-      await avisarSalidaDeVideo(io, salaId, String(socket.data.uid))
-      if (anfitrion !== undefined) await avisarParticipantes(io, salaId, anfitrion)
+    // Salir no tiene límite: nunca se debe impedir que alguien deje la sala.
+    socket.on('sala:salir', (entrada: unknown, ack: unknown) => {
+      protegido('sala:salir', ack, async () => {
+        const salaId = leerSala(entrada)
+        if (!salaId) {
+          responder(ack, { ok: false, codigo: 'SALA_NO_ENCONTRADA', mensaje: 'No encontramos una sala con ese ID.' })
+          return
+        }
+        await socket.leave(nombreSala(salaId))
+        salasDe(socket).delete(salaId)
+        const anfitrion = anfitrionesDe(socket).get(salaId)
+        anfitrionesDe(socket).delete(salaId)
+        responder(ack, { ok: true, salaId })
+        await avisarSalidaDeVideo(io, salaId, String(socket.data.uid))
+        if (anfitrion !== undefined) await avisarParticipantes(io, salaId, anfitrion)
+      })
     })
 
-    socket.on('sala:eliminar', async (entrada: unknown, ack: unknown) => {
-      const salaId = leerSala(entrada)
-      if (!salaId) {
-        responder(ack, { ok: false, codigo: 'SALA_NO_ENCONTRADA', mensaje: 'No encontramos una sala con ese ID.' })
-        return
-      }
-      const anfitrion = await anfitrionDe(salaId)
-      if (anfitrion === null) {
-        responder(ack, { ok: false, codigo: 'SALA_NO_ENCONTRADA', mensaje: 'No encontramos una sala con ese ID.' })
-        return
-      }
-      if (anfitrion !== socket.data.uid) {
-        responder(ack, { ok: false, codigo: 'SIN_PERMISO', mensaje: 'Solo quien creó la sala puede cambiarla.' })
-        return
-      }
-      io.to(nombreSala(salaId)).emit('sala:eliminada', { salaId })
-      olvidarSala(salaId)
-      await borrarSala(salaId)
-      salasDe(socket).delete(salaId)
-      anfitrionesDe(socket).delete(salaId)
-      responder(ack, { ok: true, salaId })
+    socket.on('sala:eliminar', (entrada: unknown, ack: unknown) => {
+      if (frenado(socket, 'sala', LIMITE_SALA, ack, DEMASIADOS)) return
+      protegido('sala:eliminar', ack, async () => {
+        const salaId = leerSala(entrada)
+        if (!salaId) {
+          responder(ack, { ok: false, codigo: 'SALA_NO_ENCONTRADA', mensaje: 'No encontramos una sala con ese ID.' })
+          return
+        }
+        const anfitrion = await anfitrionDe(salaId)
+        if (anfitrion === null) {
+          responder(ack, { ok: false, codigo: 'SALA_NO_ENCONTRADA', mensaje: 'No encontramos una sala con ese ID.' })
+          return
+        }
+        if (anfitrion !== socket.data.uid) {
+          responder(ack, { ok: false, codigo: 'SIN_PERMISO', mensaje: 'Solo quien creó la sala puede cambiarla.' })
+          return
+        }
+        io.to(nombreSala(salaId)).emit('sala:eliminada', { salaId })
+        olvidarSala(salaId)
+        await borrarSala(salaId)
+        salasDe(socket).delete(salaId)
+        anfitrionesDe(socket).delete(salaId)
+        responder(ack, { ok: true, salaId })
+      })
     })
 
-    socket.on('chat:enviar', async (entrada: unknown, ack: unknown) => {
-      const datos = leerEnvio(entrada)
-      if ('error' in datos) {
-        const codigo = datos.error.startsWith('Escribe') || datos.error.startsWith('El mensaje puede') ? 'MENSAJE_INVALIDO' : 'SALA_NO_ENCONTRADA'
-        responder(ack, { ok: false, codigo, mensaje: datos.error })
-        return
-      }
-      if (!salasDe(socket).has(datos.salaId)) {
-        responder(ack, { ok: false, codigo: 'NO_ESTAS_EN_LA_SALA', mensaje: 'Entra a la sala antes de escribir.' })
-        return
-      }
-      const guardado = await guardarMensaje(datos.salaId, datos.texto, String(socket.data.uid))
-      if (!guardado.ok) {
+    socket.on('chat:enviar', (entrada: unknown, ack: unknown) => {
+      if (frenado(socket, 'chat', LIMITE_CHAT, ack, DEMASIADOS_MENSAJES)) return
+      protegido('chat:enviar', ack, async () => {
+        const datos = leerEnvio(entrada)
+        if ('error' in datos) {
+          const codigo = datos.error.startsWith('Escribe') || datos.error.startsWith('El mensaje puede') ? 'MENSAJE_INVALIDO' : 'SALA_NO_ENCONTRADA'
+          responder(ack, { ok: false, codigo, mensaje: datos.error })
+          return
+        }
+        if (!salasDe(socket).has(datos.salaId)) {
+          responder(ack, { ok: false, codigo: 'NO_ESTAS_EN_LA_SALA', mensaje: 'Entra a la sala antes de escribir.' })
+          return
+        }
+        const guardado = await guardarMensaje(datos.salaId, datos.texto, String(socket.data.uid))
+        if (!guardado.ok) {
+          responder(ack, guardado)
+          return
+        }
+        // socket.to no incluye a quien envió. Quien envió usa la respuesta; los demás, el evento.
+        socket.to(nombreSala(datos.salaId)).emit('chat:mensaje', guardado.mensaje)
         responder(ack, guardado)
-        return
-      }
-      // socket.to no incluye a quien envió. Quien envió usa la respuesta; los demás, el evento.
-      socket.to(nombreSala(datos.salaId)).emit('chat:mensaje', guardado.mensaje)
-      responder(ack, guardado)
+      })
     })
 
     socket.on('rtc:oferta', (entrada: unknown, ack: unknown) => {
-      void reenviarSenal(io, socket, 'rtc:oferta', 'offer', entrada, ack)
+      if (frenado(socket, 'senal', LIMITE_SENAL, ack, DEMASIADOS)) return
+      protegido('rtc:oferta', ack, () => reenviarSenal(io, socket, 'rtc:oferta', 'offer', entrada, ack))
     })
     socket.on('rtc:respuesta', (entrada: unknown, ack: unknown) => {
-      void reenviarSenal(io, socket, 'rtc:respuesta', 'answer', entrada, ack)
+      if (frenado(socket, 'senal', LIMITE_SENAL, ack, DEMASIADOS)) return
+      protegido('rtc:respuesta', ack, () => reenviarSenal(io, socket, 'rtc:respuesta', 'answer', entrada, ack))
     })
     socket.on('rtc:candidato', (entrada: unknown, ack: unknown) => {
-      void reenviarCandidato(io, socket, entrada, ack)
+      if (frenado(socket, 'senal', LIMITE_SENAL, ack, DEMASIADOS)) return
+      protegido('rtc:candidato', ack, () => reenviarCandidato(io, socket, entrada, ack))
     })
     socket.on('rtc:medios', (entrada: unknown, ack: unknown) => {
+      if (frenado(socket, 'senal', LIMITE_SENAL, ack, DEMASIADOS)) return
       const salaId = leerSala(entrada)
       const medios = leerMedios(entrada)
       if (!salaId || !medios || !salasDe(socket).has(salaId)) {
