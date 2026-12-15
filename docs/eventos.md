@@ -110,7 +110,7 @@ Guarda el mensaje en `salas/{salaId}/mensajes` y lo emite a las demás personas 
 |---|---|---|
 | Cliente → servidor | `{ "salaId": "7Qk2mXrB9tLwN4pZs1Ha", "texto": "Nos vemos a las 4." }` | `{ "ok": true, "mensaje": { "id", "salaId", "texto", "autorUid", "nombreUsuario", "creadoEn" } }` |
 
-Errores: `MENSAJE_INVALIDO`, `NO_ESTAS_EN_LA_SALA`, `SALA_NO_ENCONTRADA`, `PERFIL_INCOMPLETO`.
+Errores: `MENSAJE_INVALIDO`, `NO_ESTAS_EN_LA_SALA`, `SALA_NO_ENCONTRADA`, `PERFIL_INCOMPLETO`, `DEMASIADOS_MENSAJES` (más de 5 mensajes en 5 segundos) y `SERVICIO_NO_DISPONIBLE`.
 
 ### `chat:mensaje` (US-10)
 
@@ -175,6 +175,20 @@ Lo emite el servidor cuando esa persona ya no tiene ninguna conexión en la sala
 | Servidor → los demás | `{ "salaId", "uid" }` |
 
 Errores de la señal: `NO_ESTAS_EN_LA_SALA`, `SENAL_INVALIDA`, `PAR_NO_ENCONTRADO`.
+
+## Límites y errores del servidor (S6-C07)
+
+Cada conexión tiene un límite por grupo de eventos, en una ventana fija. Al pasarlo, el evento no se procesa y el ack responde el error:
+
+| Grupo | Eventos | Límite | Código |
+|---|---|---|---|
+| Chat | `chat:enviar` | 5 cada 5 segundos | `DEMASIADOS_MENSAJES` |
+| Sala | `sala:entrar`, `sala:eliminar` | 10 cada 10 segundos | `DEMASIADOS_EVENTOS` |
+| Señal | `rtc:oferta`, `rtc:respuesta`, `rtc:candidato`, `rtc:medios` | 300 cada 10 segundos | `DEMASIADOS_EVENTOS` |
+
+`sala:salir` no tiene límite: nunca se impide dejar la sala.
+
+Si Firestore falla mientras se atiende un evento, el ack responde `{ "ok": false, "codigo": "SERVICIO_NO_DISPONIBLE", "mensaje": "No pudimos completar la acción. Intenta de nuevo en unos segundos." }`. El detalle queda solo en el log del servidor y el proceso sigue atendiendo las demás salas.
 
 ## Reconexión
 
